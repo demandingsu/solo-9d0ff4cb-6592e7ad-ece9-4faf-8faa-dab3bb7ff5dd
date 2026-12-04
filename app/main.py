@@ -35,7 +35,7 @@ app = FastAPI(
         "自动合组；编辑对每组采纳若干互不相交意见或整组全退；意见增删导致重组时旧裁定退回、"
         "其他组裁定照旧；全部争议裁完后合并获准意见与无冲突意见，返回付印正文。"
     ),
-    version="1.0.0",
+    version="1.0.1",
     lifespan=lifespan,
 )
 
@@ -221,7 +221,14 @@ def finalize(
     body: FinalizeRequest | None = None,
     conn: sqlite3.Connection = Depends(db_conn),
 ) -> dict[str, Any]:
-    """所有争议组均有有效裁定后，合并获准意见 + 无冲突意见，返回付印正文与改动核对。"""
+    """所有争议组均有有效裁定后，合并获准意见 + 无冲突意见，返回付印正文与改动核对。
+
+    读取（意见/分组/最新裁定）、合并与落库在同一个写事务内完成：处理期间
+    并发的提交/撤回/改判会被序列化到本次付印之前或之后，落库的正文与核对
+    明细始终反映落库当时的最新状态。仍有待裁组时返回 409
+    ``GROUPS_UNADJUDICATED`` 并列出组号；付印失败不新增记录，最近一次
+    成功付印仍可从 ``GET .../final`` 查询。
+    """
     body = body or FinalizeRequest()
     return service.finalize_document(conn, doc_id, editor=body.editor, note=body.note)
 

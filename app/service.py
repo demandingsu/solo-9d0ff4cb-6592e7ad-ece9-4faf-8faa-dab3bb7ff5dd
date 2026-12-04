@@ -186,6 +186,7 @@ def add_suggestion(
         (doc_id,),
     )
     reconcile_groups(conn, doc_id)
+    conn.commit()
     row = conn.execute("SELECT * FROM suggestions WHERE id = ?", (sid,)).fetchone()
     return suggestion_dict(row)
 
@@ -206,6 +207,7 @@ def withdraw_suggestion(conn: sqlite3.Connection, suggestion_id: str) -> dict[st
         (row["document_id"],),
     )
     reconcile_groups(conn, row["document_id"])
+    conn.commit()
     updated = conn.execute(
         "SELECT * FROM suggestions WHERE id = ?", (suggestion_id,)
     ).fetchone()
@@ -234,6 +236,8 @@ def reconcile_groups(
 
     返回 ``(当前争议组 [(token, Component)], 全部连通分量)``。
     幂等：重复调用不会重复铸令牌，也不会改变结果。
+    注意：本函数**不提交事务**，提交/回滚由调用方负责（付印会把它包进
+    自己的写事务里，避免“读到一半被并发校改插队”）。
     """
     doc = get_document_or_404(conn, doc_id)
     components = compute_components(_active_suggestion_rows(conn, doc_id))
@@ -279,7 +283,6 @@ def reconcile_groups(
                 (token["token"],),
             )
 
-    conn.commit()
     return paired, components
 
 
@@ -295,6 +298,7 @@ def latest_ruling(
 def groups_view(conn: sqlite3.Connection, doc_id: str) -> dict[str, Any]:
     get_document_or_404(conn, doc_id)
     paired, components = reconcile_groups(conn, doc_id)
+    conn.commit()  # reconcile 可能铸新令牌；提交并结束隐式事务
 
     groups_out: list[dict[str, Any]] = []
     for token, comp in paired:
@@ -533,6 +537,41 @@ def finalize_document(
     editor: str | None = None,
     note: str = "",
 ) -> dict[str, Any]:
+    """付印合并（并发安全）。
+
+    修复前：读取快照（意见/分组/最新裁定）与写入付印记录之间没有持锁，
+    并发的“提交相交意见 / 撤回 / 同组改判”会插在中间先生效，导致接口仍
+    保存旧正文、核对明细与裁定历史前后不一。
+
+    修复后：整个“读取 → 校验 → 合并 → 落库”包在同一个 ``BEGIN IMMEDIATE``
+    写事务里。SQLite 写事务互斥：本事务一开始，其他连接的提交/撤回/裁定
+    都会等它提交后才生效，因此落库的 ``final_text`` 与核对明细必然生成自
+    落库当时的最新意见、分组与最新有效裁定（即使改判前后组内意见没变、
+    grouping_rev 不变，也一样被序列化挡住）。事务内任何校验失败都整体
+    回滚：不新增付印记录，最近一次成功付印仍可照常查询。
+    """
+    # 关闭 pysqlite 隐式事务，改用手动事务（本连接专属于本次请求）。
+    conn.isolation_level = None
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        result = _finalize_locked(conn, doc_id, editor=editor, note=note)
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    return result
+
+
+def _finalize_locked(
+    conn: sqlite3.Connection,
+    doc_id: str,
+    editor: str | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """付印主体：必须在已持有写锁的事务内调用（见 finalize_document）。"""
     doc = get_document_or_404(conn, doc_id)
     paired, components = reconcile_groups(conn, doc_id)
 
@@ -709,7 +748,6 @@ def finalize_document(
         " WHERE id = ?",
         (final_text, ts, fin_id, doc_id),
     )
-    conn.commit()
     return result
 
 
