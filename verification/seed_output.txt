@@ -1,0 +1,43 @@
+================================================================================
+已在 http://127.0.0.1:8000/docs 播种演示文档
+文档 id : doc_78262913888f
+底稿原文: 图录首页：南京 金陵 刻本；次页：北京 北平 刻本；尾页：苏州 姑苏 刻本。
+================================================================================
+A1 校对甲: [5,7) '南京' -> '应天'  id=sug_3af1e71e5c38
+A2 校对乙: [5,10) '南京 金陵' -> '应天府'  id=sug_e6f67df59cf8
+B1 校对丙: [17,19) '北京' -> '京师'  id=sug_1a8c1fc8bb47
+B2 校对丁: [17,22) '北京 北平' -> '京师府'  id=sug_d8252f7874d1
+C1 校对戊: [29,31) '苏州' -> '平江'  id=sug_eedab51d1daa
+C2 校对己: [29,34) '苏州 姑苏' -> '平江府'  id=sug_e7d9639d80b7
+
+================================================================================
+在 http://localhost:8000/docs 按下面顺序 Try it out（或用 curl）：
+================================================================================
+
+1) 查组：GET /api/documents/{doc_id}/groups
+   预期 3 个组：A={A1,A2}、B={B1,B2}、C={C1,C2}，记下三个 group_id。
+
+2) 裁定（POST /api/groups/{group_id}/ruling）：
+   - A 组：{"editor":"林编辑","decision":"adopt","adopted_ids":["sug_3af1e71e5c38"]}
+   - B 组：{"editor":"林编辑","decision":"reject_all","adopted_ids":[]}
+   - C 组：{"editor":"林编辑","decision":"adopt","adopted_ids":["sug_eedab51d1daa"]}
+   （可先故意对 A 组提交 [A1,A2] 两条相交 id，观察 400 ADOPTED_INTERVALS_OVERLAP）
+
+3) 合组：新增桥接意见 M（POST /api/documents/doc_78262913888f/suggestions），
+   它的区间横跨 A、B 两组但不碰 C：
+   {"author":"校对庚","start":5,"end":22,"replacement":"通校修订"}
+   再 GET groups：A+B+M 合成一个 5 人组，C 组 group_id 与裁定原样保留。
+
+4) 旧裁定退回：对步骤 2 里 A 组的旧 group_id 再提交一次 ruling，
+   预期 409 GROUP_STALE；GET /api/documents/doc_78262913888f/ruling-returns 可见留痕。
+
+5) 拆组：POST /api/suggestions/M 的 id（步骤3响应里）/withdraw
+   再 GET groups：A、B 恢复原成员，但 group_id 都是新的、ruling 为 null；
+   C 组令牌与裁定照旧。对旧 A group_id 再裁一次 → 仍 409，
+   且 details.current_group_id 指向恢复后的新 A 组 id。
+
+6) 重审并付印：对新 A 组 adopt "sug_e6f67df59cf8"，
+   对新 B 组 adopt "sug_1a8c1fc8bb47"；
+   然后 POST /api/documents/doc_78262913888f/finalize 即返回付印正文。
+
+提示：想一键自动跑完并断言，执行  python3 scripts/demo_flow.py
